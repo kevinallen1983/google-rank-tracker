@@ -307,6 +307,31 @@ class DataForSEOProvider(SerpProvider):
         except Exception as e:
             return False, f"Request failed: {e}", ""
 
+    @staticmethod
+    def _real_link(it):
+        """取真实落地页 URL。
+
+        开启 resolve_poisoned_results（反投毒）后，DataForSEO 返回的 url 会变成
+        https://google.com/goto?url=<加密串>，domain 也变成 google.com，
+        真实域名被移到 breadcrumb 字段，形如：
+          https://www.example.com › collections › inflatable...
+        若不还原，域名匹配会全部失败（查什么都显示"未上榜"）。
+        这里优先用 breadcrumb 拼回真实 URL，拿不到再回退到 url。
+        """
+        url = it.get("url") or ""
+        breadcrumb = it.get("breadcrumb") or ""
+        dom = (it.get("domain") or "").lower()
+        is_redirect = ("google.com/goto" in url) or dom in ("google.com", "www.google.com")
+        if breadcrumb and (is_redirect or not url):
+            parts = [p.strip() for p in breadcrumb.split("›") if p.strip()]
+            if parts:
+                head = parts[0].rstrip("/")
+                rest = parts[1:]
+                # 路径片段可能被 Google 截断成 "inflatab..."，仅影响展示，
+                # 域名（head）足够用于命中判断。
+                return head + ("/" + "/".join(rest) if rest else "")
+        return url
+
     def parse_organic(self, data):
         # 结构：data.tasks[0].result[0].items[]，item.type == 'organic'
         tasks = data.get("tasks") or []
@@ -322,8 +347,10 @@ class DataForSEOProvider(SerpProvider):
                 continue  # 跳过 ai_overview / people_also_ask 等非自然结果
             out.append({
                 "title": it.get("title") or "",
-                "link": it.get("url") or "",
-                "position": it.get("rank_absolute") or it.get("rank_group") or 0,
+                "link": self._real_link(it),
+                # 官方语义：rank_group 是「同类型结果内的排名」（SEO 认知的排名），
+                # rank_absolute 包含 AI Overview/广告等元素，仅作兜底。
+                "position": it.get("rank_group") or it.get("rank_absolute") or 0,
             })
         return out
 
@@ -381,12 +408,14 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
         if p not in providers_to_try:
             providers_to_try.append(p)
 
-    last_error = None
+    # 收集每个 provider 各自的错误：避免 fallback 链里后一个源失败时
+    # 把前一个源（用户真正在用的那个）的真实失败原因覆盖掉。
+    errors = []
     for pname in providers_to_try:
         prov = _get_provider(cfg, pname)
         prov_api_key = prov.api_key()
         if not prov_api_key:
-            last_error = f"[{pname}] API key not configured"
+            errors.append(f"[{pname}] API key not configured")
             continue
 
         # 辅助：在 organic 列表中查找目标域名，命中即停以节省积分。
@@ -422,12 +451,13 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
             page = 1
             seen_links = set()
             request_failed = False
+            page_error = None
             while len(organic) < max_results and page <= max_pages:
                 if page > 1:
                     time.sleep(1.2)  # SerpBase free tier: 1 req/s
                 ok, data, _ = prov.request(keyword, extra={"page": page})
                 if not ok:
-                    last_error = f"[{pname}] {data}"
+                    page_error = f"[{pname}] {data}"
                     request_failed = True
                     break
                 page_organic = prov.parse_organic(data)
@@ -443,8 +473,7 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
                     break
                 page += 1
             if request_failed or not organic:
-                if not last_error:
-                    last_error = f"[{pname}] No organic results returned"
+                errors.append(page_error or f"[{pname}] No organic results returned")
                 continue
         elif pname == "dataforseo":
             # DataForSEO 按 task 计费（不是按页），live/advanced 一次可按 depth 返回多条，
@@ -452,11 +481,11 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
             depth = max(10, min(100, max_pages * 10, max_results))
             ok, data, _ = prov.request(keyword, extra={"num": depth})
             if not ok:
-                last_error = f"[{pname}] {data}"
+                errors.append(f"[{pname}] {data}")
                 continue
             organic = prov.parse_organic(data)
             if not organic:
-                last_error = f"[{pname}] No organic results returned"
+                errors.append(f"[{pname}] No organic results returned")
                 continue
             return _build_result(organic)
         else:
@@ -466,10 +495,11 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
             page = 1
             seen_links = set()
             request_failed = False
+            page_error = None
             while page <= max_pages:
                 ok, data, _ = prov.request(keyword, extra={"num": 10, "page": page})
                 if not ok:
-                    last_error = f"[{pname}] {data}"
+                    page_error = f"[{pname}] {data}"
                     request_failed = True
                     break
                 page_organic = prov.parse_organic(data)
@@ -485,11 +515,17 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
                     break
                 page += 1
             if request_failed or not organic:
-                if not last_error:
-                    last_error = f"[{pname}] No organic results returned"
+                errors.append(page_error or f"[{pname}] No organic results returned")
                 continue
 
         return _build_result(organic)
+
+    # 说明 fallback 情况：让用户一眼看出「主数据源失败 → 备用源也失败」，
+    # 而不是只看到备用源的报错（曾导致误判为主数据源没问题）。
+    if len(errors) > 1:
+        err_text = " | ".join(errors) + f"（主数据源 {provider_name} 未返回结果，已尝试备用源：{', '.join(providers_to_try[1:])}）"
+    else:
+        err_text = errors[0] if errors else "All providers failed"
 
     return {
         "provider": provider_name,
@@ -499,7 +535,7 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
         "found_url": None,
         "total_checked": 0,
         "raw_results": [],
-        "error": last_error or "All providers failed",
+        "error": err_text,
     }
 
 
