@@ -93,9 +93,16 @@
       <select id="provider" onchange="onProviderChange()">
         <option value="serper">Serper.dev（推荐，2500 免费积分）</option>
         <option value="serpbase">SerpBase（仅 100 免费积分，慎用）</option>
+        <option value="dataforseo">DataForSEO（按量付费，数据最全，需 $50 起充）</option>
       </select>
       <label id="apikeyLabel">Serper API Key</label>
       <input id="apikey" type="password" placeholder="在对应官网注册后获取">
+      <div id="dfsAdvanced" style="display:none; margin-top:8px">
+        <label style="display:flex; align-items:center; gap:8px; cursor:pointer">
+          <input type="checkbox" id="dfsResolve"> 开启反投毒（resolve_poisoned_results，建议勾选，成本略高）
+        </label>
+        <div class="hint" style="margin-top:4px">DataForSEO 凭据填 <b>login:password</b> 或后台复制的 base64 串（API 密码在 dataforseo 后台 API Access 页获取）。</div>
+      </div>
       <div class="row">
         <div>
           <label>目标国家 (gl)</label>
@@ -152,7 +159,7 @@
         <option value="desktop">电脑端</option>
         <option value="mobile">移动端</option>
       </select>
-      <div class="hint" id="creditsHint" style="color:#c2410c">SerpBase / Serper 都是每翻 1 页扣 1 积分；前 10 页 ≈ 每个关键词扣 10 积分。</div>
+      <div class="hint" id="creditsHint" style="color:#c2410c">Serper / SerpBase 每翻 1 页扣 1 积分（10 页≈10 积分）；DataForSEO 按请求计费，单次最多拿 100 条，通常更省。</div>
       <div class="toolbar" style="margin-top:16px">
         <button class="btn-primary" onclick="saveConfig()">保存配置</button>
       </div>
@@ -263,14 +270,22 @@ function updateDefaultDeviceLabel(cfgDevice){
 
 async function onProviderChange(){
   const p = $('provider').value;
-  $('apikeyLabel').textContent = p==='serper' ? 'Serper API Key' : 'SerpBase API Key';
-  $('apikey').placeholder = p==='serper' ? '在 serper.dev 注册后获取' : '在 serpbase.dev 注册后获取';
+  const meta = {
+    serper:     {label:'Serper API Key',        ph:'在 serper.dev 注册后获取'},
+    serpbase:   {label:'SerpBase API Key',      ph:'在 serpbase.dev 注册后获取'},
+    dataforseo: {label:'DataForSEO 凭据',        ph:'login:password 或 base64 串'}
+  }[p] || {label:'API Key', ph:'在对应官网注册后获取'};
+  $('apikeyLabel').textContent = meta.label;
+  $('apikey').placeholder = meta.ph;
+  $('dfsAdvanced').style.display = (p==='dataforseo') ? '' : 'none';
   // 关键修复：切换 provider 时，立即从服务端读取该 provider 已保存的 key，
   // 避免输入框里残留上一个 provider 的 key 导致保存时把另一个 key 覆盖掉。
   try{
     const r = await fetch('/api/config');
     const c = await r.json();
     $('apikey').value = getProviderKey(c, p);
+    const prov = (c.providers||{})[p] || {};
+    $('dfsResolve').checked = !!prov.resolve_poisoned;
   }catch(e){ console.warn('读取 provider key 失败', e); }
 }
 
@@ -285,6 +300,7 @@ async function saveConfig(){
   };
   // 如果 key 输入框为空，就不发送 api_key，避免后端把已保存的 key 清空。
   if(apiKey){ body.api_key = apiKey; }
+  if($('provider').value==='dataforseo'){ body.dfs_resolve = $('dfsResolve').checked; }
   const r = await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j = await r.json();
   if(j.ok){ $('cfgStatus').textContent='配置已保存。'; $('cfgStatus').className='status';

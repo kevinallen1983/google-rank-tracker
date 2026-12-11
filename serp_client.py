@@ -1,4 +1,4 @@
-"""SERP 查询客户端，支持多数据源（SerpBase / Serper.dev / ValueSERP 风格）。
+"""SERP 查询客户端，支持多数据源（SerpBase / Serper.dev / DataForSEO）。
 
 使用策略：
 1. config.json 中 `provider` 字段决定默认数据源（默认 serper）。
@@ -6,12 +6,32 @@
 3. 如果默认 provider 失败，可尝试 fallback_providers 列表里的其他源。
 4. 优先一次性抓取前 100 条（num=100），失败再降级为翻页。
 """
+import base64
 import json
 import os
 import time
 import urllib.request
 import urllib.error
 from urllib.parse import urljoin
+
+
+# DataForSEO 使用数字 location_code / language_code，这里做常见映射。
+# 完整列表见 https://docs.dataforseo.com/v3/appendix/locations_codes/
+DFS_LOCATION_CODES = {
+    "us": 2840, "uk": 2826, "ca": 2124, "au": 2036, "de": 2015,
+    "fr": 2250, "es": 2723, "it": 2280, "nl": 2276, "br": 2076,
+    "jp": 2137, "ae": 2018, "sa": 2096, "in": 2096, "mx": 2180,
+    "za": 2224,
+}
+# hl（界面语言）→ DataForSEO language_code。en-gb / zh-cn 等需规范化。
+DFS_LANGUAGE_CODES = {
+    "en": "en", "en-gb": "en", "de": "de", "fr": "fr", "es": "es",
+    "pt": "pt", "pt-br": "pt", "nl": "nl", "it": "it", "ru": "ru",
+    "ar": "ar", "ja": "ja", "zh-cn": "zh-CN", "zh-tw": "zh-TW",
+}
+# DataForSEO 的 device 只接受 desktop / mobile（default 不传，默认 desktop）
+def _dfs_device(device):
+    return "mobile" if device == "mobile" else "desktop"
 
 
 from paths import app_dir
@@ -211,9 +231,107 @@ class SerperProvider(SerpProvider):
         return out
 
 
+class DataForSEOProvider(SerpProvider):
+    """DataForSEO Google Organic SERP API（Basic Auth / live/advanced）。
+
+    凭据：DataForSEO 用 login:password 的 Basic Auth，不是单 key。
+    这里兼容两种填法（都放进 api_key 字段）：
+      1) 后台 API Access 页直接复制的「已 base64 编码」字符串（含 ':' 编码后不含冒号）；
+      2) 直接填 'login:password'，本类会自动 base64 编码。
+    判断依据：含 ':' 且不是纯 base64 字符 → 视为明文 login:password。
+    """
+    name = "dataforseo"
+
+    def default_endpoint(self):
+        return "https://api.dataforseo.com/v3/serp/google/organic/live/advanced"
+
+    def _basic_token(self):
+        key = self.api_key()
+        if not key:
+            return ""
+        # 已编码的 base64 通常不含 ':'；含 ':' 视为明文 login:password
+        if ":" in key:
+            return base64.b64encode(key.encode("utf-8")).decode("ascii")
+        return key
+
+    def request(self, keyword, extra=None):
+        extra = extra or {}
+        endpoint = self.endpoint()
+        token = self._basic_token()
+        if not token:
+            return False, "API credentials not configured (fill login:password or base64 token)", ""
+
+        serp = self.cfg.get("serp", {})
+        gl = (serp.get("gl") or "us").lower()
+        hl = (serp.get("hl") or "en").lower()
+        device = _dfs_device(self.cfg.get("serp", {}).get("device", "default"))
+
+        task = {
+            "keyword": keyword,
+            "location_code": DFS_LOCATION_CODES.get(gl, 2840),
+            "language_code": DFS_LANGUAGE_CODES.get(hl, "en"),
+            "device": device,
+            # depth = 本页期望的条数；live/advanced 一次可按 depth 返回，通常 10~100。
+            "depth": extra.get("num", 10),
+        }
+        # 可选反投毒参数（DataForSEO 默认可能被 SERP 投毒）：
+        # 用户在 providers.dataforseo.resolve_poisoned 设为 true 时开启。
+        if self.provider_cfg.get("resolve_poisoned"):
+            task["resolve_poisoned_results"] = True
+
+        # DataForSEO 请求体是数组，即使只有一条任务。
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps([task]).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Basic " + token,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                raw = r.read().decode("utf-8", errors="replace")
+                data = json.loads(raw)
+                # HTTP 200 也可能 task 级失败：status_code != 20000
+                tasks = data.get("tasks") or []
+                if not tasks:
+                    return False, f"API error: {data.get('status_message') or 'no tasks'}", raw
+                t0 = tasks[0]
+                if t0.get("status_code") != 20000:
+                    return False, f"Task status {t0.get('status_code')}: {t0.get('status_message')}", raw
+                return True, data, raw
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")
+            return False, f"HTTP Error {e.code}: {e.reason} (body: {body[:500]})", body
+        except Exception as e:
+            return False, f"Request failed: {e}", ""
+
+    def parse_organic(self, data):
+        # 结构：data.tasks[0].result[0].items[]，item.type == 'organic'
+        tasks = data.get("tasks") or []
+        if not tasks:
+            return []
+        result = tasks[0].get("result") or []
+        if not result:
+            return []
+        items = result[0].get("items") or []
+        out = []
+        for it in items:
+            if it.get("type") != "organic":
+                continue  # 跳过 ai_overview / people_also_ask 等非自然结果
+            out.append({
+                "title": it.get("title") or "",
+                "link": it.get("url") or "",
+                "position": it.get("rank_absolute") or it.get("rank_group") or 0,
+            })
+        return out
+
+
 PROVIDERS = {
     "serpbase": SerpBaseProvider,
     "serper": SerperProvider,
+    "dataforseo": DataForSEOProvider,
 }
 
 
@@ -328,6 +446,19 @@ def check_rank(keyword, domain=None, provider=None, max_results=100, max_pages=N
                 if not last_error:
                     last_error = f"[{pname}] No organic results returned"
                 continue
+        elif pname == "dataforseo":
+            # DataForSEO 按 task 计费（不是按页），live/advanced 一次可按 depth 返回多条，
+            # 因此用单次请求拿够即可，比逐页更省钱。depth 受"前 N 页"和 max_results 共同约束。
+            depth = max(10, min(100, max_pages * 10, max_results))
+            ok, data, _ = prov.request(keyword, extra={"num": depth})
+            if not ok:
+                last_error = f"[{pname}] {data}"
+                continue
+            organic = prov.parse_organic(data)
+            if not organic:
+                last_error = f"[{pname}] No organic results returned"
+                continue
+            return _build_result(organic)
         else:
             # Serper：按 page 逐页抓取（每页 10 条），命中即停，避免浪费积分。
             # 一次性 num=50 的请求与后续 num=10/page 的翻页容易重叠且行为不可预测，

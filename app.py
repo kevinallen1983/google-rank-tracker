@@ -49,6 +49,11 @@ DEFAULT_CONFIG = {
         "serpbase": {
             "endpoint": "https://api.serpbase.dev/google/search",
             "api_key": ""
+        },
+        "dataforseo": {
+            "endpoint": "https://api.dataforseo.com/v3/serp/google/organic/live/advanced",
+            "api_key": "",
+            "resolve_poisoned": False
         }
     },
     "keywords": ["custom inflatable tent", "inflatable advertising tent"],
@@ -115,6 +120,9 @@ def post_config():
         cfg["api_key"] = api_key  # 保留顶层兼容
     if "endpoint" in data:
         providers[provider]["endpoint"] = data["endpoint"]
+    # DataForSEO 反投毒开关（按 provider 保存，避免切换数据源时互相覆盖）
+    if "dfs_resolve" in data:
+        providers[provider]["resolve_poisoned"] = bool(data["dfs_resolve"])
 
     serp = cfg.setdefault("serp", {})
     serp["hl"] = data.get("hl", serp.get("hl", "en"))

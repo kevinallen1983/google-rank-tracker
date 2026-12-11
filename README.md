@@ -86,9 +86,13 @@ python app.py                                      # 看板：http://127.0.0.1:5
    copy config.example.json config.json
    ```
 2. 选择服务商并填入对应 Key（看板「基础配置」里也能改）：
-   - **SerpBase**：打开 https://serpbase.dev 注册（送 100 次免费搜索），登录后复制 API Key，填进 `providers.serpbase.api_key`
    - **Serper.dev**：打开 https://serper.dev 注册获取 Key，填进 `providers.serper.api_key`
-3. 在 `config.json` 里填好 `domain`（你的域名，不带 `www.`），并把 `provider` 设成你要用的服务商（`serper` 或 `serpbase`）
+   - **SerpBase**：打开 https://serpbase.dev 注册（送 100 次免费搜索），登录后复制 API Key，填进 `providers.serpbase.api_key`
+   - **DataForSEO**：打开 https://dataforseo.com 注册（送 $1 体验金），在后台 **API Access** 页拿 `login` 和自动生成的 `api password`（注意：不是登录密码）。凭据填进 `providers.dataforseo.api_key`，支持两种写法：
+     - `login:password`（推荐，程序自动 base64 编码），或
+     - 后台直接复制的、已 base64 编码的整串。
+     建议同时把 `providers.dataforseo.resolve_poisoned` 设为 `true`（看板里有「开启反投毒」勾选框），原因见下方「数据源可靠性」。
+3. 在 `config.json` 里填好 `domain`（你的域名，不带 `www.`），并把 `provider` 设成你要用的服务商（`serper` / `serpbase` / `dataforseo`）
 
 > 想换别的 SERP API 也可以：在 `config.json` 的 `providers` 增加一项并设好 `endpoint`（返回需含 `organic[]` 的 `rank`/`link` 字段），再改 `serp_client.py` 的解析逻辑即可。
 
@@ -155,8 +159,9 @@ schtasks /delete /tn "GoogleRankTrackerDaily" /f
   "domain": "your-domain.com",
   "provider": "serper",
   "providers": {
-    "serper":   { "endpoint": "https://google.serper.dev/search",       "api_key": "" },
-    "serpbase": { "endpoint": "https://api.serpbase.dev/google/search", "api_key": "" }
+    "serper":     { "endpoint": "https://google.serper.dev/search",                          "api_key": "" },
+    "serpbase":   { "endpoint": "https://api.serpbase.dev/google/search",                    "api_key": "" },
+    "dataforseo": { "endpoint": "https://api.dataforseo.com/v3/serp/google/organic/live/advanced", "api_key": "", "resolve_poisoned": false }
   },
   "serp": {
     "hl": "en",          // 界面语言：en / de / fr / es / pt-br ...
@@ -173,6 +178,54 @@ schtasks /delete /tn "GoogleRankTrackerDaily" /f
 
 - **检查深度 `max_pages`**：API 没有「一次返回 100 条」的参数，靠翻页实现。默认翻 5 页（约前 50 名）。想查前 100 名就设 10。翻得越深，单次消耗查询次数越多（仍极便宜）。
 - 排名 `position` 为 `null` 表示当天该词**未进入**所查页数的前 N 名（不是第 0 名）。
+
+---
+
+## 五之二、数据源可靠性对比（哪个更准？）
+
+三个数据源都能查排名，但**数据纯净度、稳定性、成本**差别不小。结论先给：
+
+> **只求排名准、省心 → 选 Serper；要保证最强覆盖+反作弊且预算充足 → 选 DataForSEO（务必开反投毒）；SerpBase 胜在便宜和长尾覆盖，适合预算敏感。**
+
+### 数据纯净度（最重要：会不会返回"假 Google"）
+
+2026 年 11 月一项品牌词实测（100 个品牌，品牌官网本应稳居第 1，看哪家 API 返回真 Google）：
+
+| 数据源 | 品牌词第 1 名正确率（美国） | 说明 |
+|--------|:---:|------|
+| Oxylabs | 100% | 最干净，但最慢最贵 |
+| **Serper** | **97%** | 无需额外配置就干净，性价比首选 |
+| SerpApi | 94% | 贵 |
+| Bright Data | 75% | 部分投毒 |
+| **DataForSEO（默认）** | **37%** | ⚠️ 默认被 SERP 投毒严重，SEO 类词更低（链接构建类仅 15%） |
+| **DataForSEO（开反投毒）** | **97%** | ✅ 开启 `resolve_poisoned` 后回到第一梯队，但成本涨数倍 |
+
+### 稳定性与覆盖（500 关键词、两周实测 + 长尾横评）
+
+| 维度 | Serper | SerpBase | DataForSEO |
+|------|:---:|:---:|:---:|
+| 请求成功率 | ~99% | ~99.4% | ~99.5% |
+| 长尾词命中率 | 90% | **94%** | 85% |
+| 空结果率 | 中 | **最低** | 较高 |
+| 延迟 P50 | ~1.2s | **<1s** | ~1.3s |
+| 字段完整度（PAA/KG） | 中 | **最高** | 中 |
+
+### 成本
+
+| 数据源 | 计费方式 | 参考价 | 免费额度 |
+|--------|---------|--------|---------|
+| Serper | 按页/积分 | ~$1/千次 | 2500 积分 |
+| SerpBase | 按页/积分 | ~$0.4–0.5/千次 | 100 次 |
+| DataForSEO | 按请求，余额不过期 | 标准 ~$0.6–2/千次；开反投毒 ~$4.5–5/千次 | $1 体验金；$50 起充 |
+
+### 给你的选择建议（B2B 外贸排名监控场景）
+
+- **默认用 Serper**：97% 品牌词正确率、无需折腾、免费额度够起步。本工具默认就是它。
+- **DataForSEO**：数据字段最全、成功率最高、余额不过期，适合你要长期稳定跑、且能接受 $50 起充。**但一定勾选「开启反投毒」**，否则默认数据可能被投毒，排名会 falsely 偏差——那测出来的是"给机器人看的 Google"，不是客户的 Google。
+- **SerpBase**：最便宜、长尾和字段覆盖意外地好，缺点是免费额度少、限速 1 QPS、成功率略低。适合大量关键词、成本敏感时用。
+- **想更放心**：可以用 `fallback_providers`（如 `["serper","dataforseo"]`）做双源互备，主源失败自动切备用源。
+
+> 注：以上数据来自 2026 年第三方横评（aicitationinsights、CSDN 500 词实测、长尾 5000 词横评），是特定时间/样本下的结果，会随各家策略变化，仅供选型参考。真正判断哪个源对你更准的方法：**用你自己的品牌词各查一遍，看谁把你的官网排第 1**。
 
 ---
 

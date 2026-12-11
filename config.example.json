@@ -10,6 +10,11 @@
     "serpbase": {
       "endpoint": "https://api.serpbase.dev/google/search",
       "api_key": ""
+    },
+    "dataforseo": {
+      "endpoint": "https://api.dataforseo.com/v3/serp/google/organic/live/advanced",
+      "api_key": "",
+      "resolve_poisoned": false
     }
   },
   "keywords": [
